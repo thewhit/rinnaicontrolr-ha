@@ -1,14 +1,21 @@
 {
     "config": {
         "abort": {
+            "reconfigure_successful": "Host updated",
             "already_configured": "Device is already configured"
         },
         "error": {
+            "invalid_host": "Invalid host name or IP address",
+            "another_device": "That address belongs to a different water heater",
             "cannot_connect": "Failed to connect",
             "invalid_auth": "Invalid authentication",
             "unknown": "Unexpected error"
         },
         "step": {
+            "reconfigure": {
+                "title": "Update controller address",
+                "data": {"host": "Host"}
+            },
             "user": {
                 "data": {
                     "host": "Host",

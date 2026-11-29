@@ -3,56 +3,91 @@ import json
 import socket
 import re
 import time
+import functools
 
 from .const import LOGGER
 
 PORT = 9798
 BUFF_SIZE = 512
+CONNECT_TIMEOUT = 5
+BANNER_TIMEOUT = 2
+
+def _serialized(func):
+    """Run a client call under the per-client lock.
+
+    The controller handles very few simultaneous TCP sessions, so polls,
+    commands and maintenance retrievals must not overlap.
+    """
+
+    @functools.wraps(func)
+    async def wrapper(self, *args, **kwargs):
+        async with self._lock:
+            return await func(self, *args, **kwargs)
+
+    return wrapper
+
 
 class WaterHeater(object):
     def __init__(self, host):
         self.host = host
+        self._lock = asyncio.Lock()
 
+    async def _exchange(self, command: bytes) -> str:
+        """Send one command and return the reply, always closing the socket.
+
+        Every wait is bounded, and the connection is closed in ``finally`` so a
+        cancelled or failed call (e.g. during a network restart) can't leak a
+        session on the controller, which only tolerates a few at once.
+        """
+        writer = None
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(self.host, PORT), timeout=CONNECT_TIMEOUT
+            )
+            LOGGER.debug("Connection established")
+
+            # The console may or may not send a banner; don't wait forever
+            try:
+                banner = await asyncio.wait_for(reader.read(1024), timeout=BANNER_TIMEOUT)
+                LOGGER.debug(f"Initial data received: {banner.decode('utf-8', 'replace')}")
+            except asyncio.TimeoutError:
+                LOGGER.debug("No console banner received")
+
+            writer.write(command)
+            await writer.drain()
+
+            chunks = []
+            loop = asyncio.get_running_loop()
+            begin = loop.time()
+            hard_deadline = begin + 15
+            while loop.time() < hard_deadline:
+                if chunks and loop.time() - begin > 2:
+                    break
+                if not chunks and loop.time() - begin > 4:
+                    break
+                try:
+                    data = await asyncio.wait_for(reader.read(8192), timeout=1)
+                except asyncio.TimeoutError:
+                    break
+                if not data:  # peer closed the connection
+                    break
+                chunks.append(data.decode("utf-8", "replace"))
+                begin = loop.time()
+            return "".join(chunks)
+        finally:
+            if writer is not None:
+                writer.close()
+                try:
+                    await asyncio.wait_for(writer.wait_closed(), timeout=2)
+                except (asyncio.TimeoutError, OSError):
+                    pass
+            LOGGER.debug("Connection closed")
+
+    @_serialized
     async def get_status(self):
         LOGGER.debug("Getting status from water heater")
         try:
-            # Create a socket object
-            reader, writer = await asyncio.open_connection(self.host, PORT)
-            LOGGER.debug("Connection established")
-
-            # Assuming the server sends data upon connection
-            socket_data = await reader.read(1024)
-            socket_data = socket_data.decode('utf-8')
-            LOGGER.debug(f"Initial data received: {socket_data}")
-
-            writer.write(b'list\n')
-            await writer.drain()
-            LOGGER.debug("Sent 'list' command")
-
-            total_data = []
-            timeout = 2
-
-            begin = asyncio.get_event_loop().time()
-            while True:
-                if total_data and asyncio.get_event_loop().time() - begin > timeout:
-                    break
-                elif asyncio.get_event_loop().time() - begin > timeout * 2:
-                    break
-
-                try:
-                    socket_data = await asyncio.wait_for(reader.read(8192), timeout=1)
-                    if socket_data:
-                        total_data.append(socket_data.decode())
-                        begin = asyncio.get_event_loop().time()
-                        LOGGER.debug(f"Data chunk received: {socket_data.decode()}")
-                    else:
-                        await asyncio.sleep(0.1)
-                except asyncio.TimeoutError:
-                    break  # If reading data takes too long, break out
-
-            writer.close()
-            await writer.wait_closed()
-            LOGGER.debug("Connection closed")
+            total_data = [await self._exchange(b'list\n')]
 
             status = self.parse_data(''.join(total_data))
             LOGGER.debug(f"Parsed status: {status}")
@@ -70,46 +105,11 @@ class WaterHeater(object):
 
         return None
     
+    @_serialized
     async def get_sysinfo(self):
         LOGGER.debug("Getting system info from water heater")
         try:
-            # Create a socket object
-            reader, writer = await asyncio.open_connection(self.host, PORT)
-            LOGGER.debug("Connection established")
-
-            # Assuming the server sends data upon connection
-            socket_data = await reader.read(1024)
-            socket_data = socket_data.decode('utf-8')
-            LOGGER.debug(f"Initial data received: {socket_data}")
-
-            writer.write(b'sysinfo\n')
-            await writer.drain()
-            LOGGER.debug("Sent 'sysinfo' command")
-
-            total_data = []
-            timeout = 2
-
-            begin = asyncio.get_event_loop().time()
-            while True:
-                if total_data and asyncio.get_event_loop().time() - begin > timeout:
-                    break
-                elif asyncio.get_event_loop().time() - begin > timeout * 2:
-                    break
-
-                try:
-                    socket_data = await asyncio.wait_for(reader.read(8192), timeout=1)
-                    if socket_data:
-                        total_data.append(socket_data.decode())
-                        begin = asyncio.get_event_loop().time()
-                        LOGGER.debug(f"Data chunk received: {socket_data.decode()}")
-                    else:
-                        await asyncio.sleep(0.1)
-                except asyncio.TimeoutError:
-                    break  # If reading data takes too long, break out
-
-            writer.close()
-            await writer.wait_closed()
-            LOGGER.debug("Connection closed")
+            total_data = [await self._exchange(b'sysinfo\n')]
 
             sysinfo = ''.join(total_data)
             LOGGER.debug(f"System info received: {sysinfo}")
@@ -187,46 +187,11 @@ class WaterHeater(object):
         LOGGER.debug(f"Parsed key-value pairs: {key_value_pairs}")
         return key_value_pairs
 
+    @_serialized
     async def set_temperature(self, temp: int):
         LOGGER.debug(f"Setting temperature to {temp}")
         try:
-            # Create a socket object
-            reader, writer = await asyncio.open_connection(self.host, PORT)
-            LOGGER.debug("Connection established")
-
-            # Assuming the server sends data upon connection
-            socket_data = await reader.read(1024)
-            socket_data = socket_data.decode('utf-8')
-            LOGGER.debug(f"Initial data received: {socket_data}")
-
-            writer.write(bytes('set set_domestic_temperature ' + str(temp) + '\n', 'utf-8'))
-            await writer.drain()
-            LOGGER.debug("Sent 'set_domestic_temperature' command")
-
-            total_data = []
-            timeout = 2
-
-            begin = asyncio.get_event_loop().time()
-            while True:
-                if total_data and asyncio.get_event_loop().time() - begin > timeout:
-                    break
-                elif asyncio.get_event_loop().time() - begin > timeout * 2:
-                    break
-
-                try:
-                    socket_data = await asyncio.wait_for(reader.read(8192), timeout=1)
-                    if socket_data:
-                        total_data.append(socket_data.decode())
-                        begin = asyncio.get_event_loop().time()
-                        LOGGER.debug(f"Data chunk received: {socket_data.decode()}")
-                    else:
-                        await asyncio.sleep(0.1)
-                except asyncio.TimeoutError:
-                    break  # If reading data takes too long, break out
-
-            writer.close()
-            await writer.wait_closed()
-            LOGGER.debug("Connection closed")
+            total_data = [await self._exchange(bytes('set set_domestic_temperature ' + str(temp) + '\n', 'utf-8'))]
 
             request = ''.join(total_data)
             LOGGER.debug(f"Request response: {request}")
@@ -249,50 +214,11 @@ class WaterHeater(object):
         return None
 
 
+    @_serialized
     async def start_recirculation(self, duration: int):
         LOGGER.debug(f"Starting recirculation for {duration} minutes")
         try:
-            # Create a socket object
-            reader, writer = await asyncio.open_connection(self.host, PORT)
-            LOGGER.debug("Connection established")
-
-            # Assuming the server sends data upon connection
-            socket_data = await reader.read(1024)
-            socket_data = socket_data.decode('utf-8')
-            LOGGER.debug(f"Initial data received: {socket_data}")
-
-            writer.write(bytes('set recirculation_duration ' + str(duration) + '\n', 'utf-8'))
-            await writer.drain()
-            LOGGER.debug("Sent 'recirculation_duration' command")
-
-            writer.write(bytes('set set_recirculation_enabled true' + '\n', 'utf-8'))
-            await writer.drain()
-            LOGGER.debug("Sent 'set_recirculation_enabled' command")
-
-            total_data = []
-            timeout = 2
-
-            begin = asyncio.get_event_loop().time()
-            while True:
-                if total_data and asyncio.get_event_loop().time() - begin > timeout:
-                    break
-                elif asyncio.get_event_loop().time() - begin > timeout * 2:
-                    break
-
-                try:
-                    socket_data = await asyncio.wait_for(reader.read(8192), timeout=1)
-                    if socket_data:
-                        total_data.append(socket_data.decode())
-                        begin = asyncio.get_event_loop().time()
-                        LOGGER.debug(f"Data chunk received: {socket_data.decode()}")
-                    else:
-                        await asyncio.sleep(0.1)
-                except asyncio.TimeoutError:
-                    break  # If reading data takes too long, break out
-
-            writer.close()
-            await writer.wait_closed()
-            LOGGER.debug("Connection closed")
+            total_data = [await self._exchange(bytes('set recirculation_duration ' + str(duration) + '\n', 'utf-8'))]
 
             request = ''.join(total_data)
             LOGGER.debug(f"Request response: {request}")
@@ -314,46 +240,11 @@ class WaterHeater(object):
         return None
 
 
+    @_serialized
     async def stop_recirculation(self):
         LOGGER.debug("Stopping recirculation")
         try:
-            # Create a socket object
-            reader, writer = await asyncio.open_connection(self.host, PORT)
-            LOGGER.debug("Connection established")
-
-            # Assuming the server sends data upon connection
-            socket_data = await reader.read(1024)
-            socket_data = socket_data.decode('utf-8')
-            LOGGER.debug(f"Initial data received: {socket_data}")
-
-            writer.write(bytes('set set_recirculation_enabled false' + '\n', 'utf-8'))
-            await writer.drain()
-            LOGGER.debug("Sent 'set_recirculation_enabled' command")
-
-            total_data = []
-            timeout = 2
-
-            begin = asyncio.get_event_loop().time()
-            while True:
-                if total_data and asyncio.get_event_loop().time() - begin > timeout:
-                    break
-                elif asyncio.get_event_loop().time() - begin > timeout * 2:
-                    break
-
-                try:
-                    socket_data = await asyncio.wait_for(reader.read(8192), timeout=1)
-                    if socket_data:
-                        total_data.append(socket_data.decode())
-                        begin = asyncio.get_event_loop().time()
-                        LOGGER.debug(f"Data chunk received: {socket_data.decode()}")
-                    else:
-                        await asyncio.sleep(0.1)
-                except asyncio.TimeoutError:
-                    break  # If reading data takes too long, break out
-
-            writer.close()
-            await writer.wait_closed()
-            LOGGER.debug("Connection closed")
+            total_data = [await self._exchange(bytes('set set_recirculation_enabled false' + '\n', 'utf-8'))]
 
             request = ''.join(total_data)
             LOGGER.debug(f"Request response: {request}")
@@ -374,46 +265,11 @@ class WaterHeater(object):
 
         return None
 
+    @_serialized
     async def vacation_mode_on(self):
         LOGGER.debug("Turning vacation mode on")
         try:
-            # Create a socket object
-            reader, writer = await asyncio.open_connection(self.host, PORT)
-            LOGGER.debug("Connection established")
-
-            # Assuming the server sends data upon connection
-            socket_data = await reader.read(1024)
-            socket_data = socket_data.decode('utf-8')
-            LOGGER.debug(f"Initial data received: {socket_data}")
-
-            writer.write(bytes('set schedule_holiday true' + '\n', 'utf-8'))
-            await writer.drain()
-            LOGGER.debug("Sent 'schedule_holiday' command")
-
-            total_data = []
-            timeout = 2
-
-            begin = asyncio.get_event_loop().time()
-            while True:
-                if total_data and asyncio.get_event_loop().time() - begin > timeout:
-                    break
-                elif asyncio.get_event_loop().time() - begin > timeout * 2:
-                    break
-
-                try:
-                    socket_data = await asyncio.wait_for(reader.read(8192), timeout=1)
-                    if socket_data:
-                        total_data.append(socket_data.decode())
-                        begin = asyncio.get_event_loop().time()
-                        LOGGER.debug(f"Data chunk received: {socket_data.decode()}")
-                    else:
-                        await asyncio.sleep(0.1)
-                except asyncio.TimeoutError:
-                    break  # If reading data takes too long, break out
-
-            writer.close()
-            await writer.wait_closed()
-            LOGGER.debug("Connection closed")
+            total_data = [await self._exchange(bytes('set schedule_holiday true' + '\n', 'utf-8'))]
 
             request = ''.join(total_data)
             LOGGER.debug(f"Request response: {request}")
@@ -434,46 +290,11 @@ class WaterHeater(object):
 
         return None
 
+    @_serialized
     async def vacation_mode_off(self):
         LOGGER.debug("Turning vacation mode off")
         try:
-            # Create a socket object
-            reader, writer = await asyncio.open_connection(self.host, PORT)
-            LOGGER.debug("Connection established")
-
-            # Assuming the server sends data upon connection
-            socket_data = await reader.read(1024)
-            socket_data = socket_data.decode('utf-8')
-            LOGGER.debug(f"Initial data received: {socket_data}")
-
-            writer.write(bytes('set schedule_holiday false' + '\n', 'utf-8'))
-            await writer.drain()
-            LOGGER.debug("Sent 'schedule_holiday' command")
-
-            total_data = []
-            timeout = 2
-
-            begin = asyncio.get_event_loop().time()
-            while True:
-                if total_data and asyncio.get_event_loop().time() - begin > timeout:
-                    break
-                elif asyncio.get_event_loop().time() - begin > timeout * 2:
-                    break
-
-                try:
-                    socket_data = await asyncio.wait_for(reader.read(8192), timeout=1)
-                    if socket_data:
-                        total_data.append(socket_data.decode())
-                        begin = asyncio.get_event_loop().time()
-                        LOGGER.debug(f"Data chunk received: {socket_data.decode()}")
-                    else:
-                        await asyncio.sleep(0.1)
-                except asyncio.TimeoutError:
-                    break  # If reading data takes too long, break out
-
-            writer.close()
-            await writer.wait_closed()
-            LOGGER.debug("Connection closed")
+            total_data = [await self._exchange(bytes('set schedule_holiday false' + '\n', 'utf-8'))]
 
             request = ''.join(total_data)
             LOGGER.debug(f"Request response: {request}")
@@ -494,46 +315,11 @@ class WaterHeater(object):
 
         return None
 
+    @_serialized
     async def turn_off(self):
         LOGGER.debug("Turning off water heater")
         try:
-            # Create a socket object
-            reader, writer = await asyncio.open_connection(self.host, PORT)
-            LOGGER.debug("Connection established")
-
-            # Assuming the server sends data upon connection
-            socket_data = await reader.read(1024)
-            socket_data = socket_data.decode('utf-8')
-            LOGGER.debug(f"Initial data received: {socket_data}")
-
-            writer.write(bytes('set set_operation_enabled false' + '\n' ,'utf-8'))
-            await writer.drain()
-            LOGGER.debug("Sent 'set_operation_enabled' command")
-
-            total_data = []
-            timeout = 2
-
-            begin = asyncio.get_event_loop().time()
-            while True:
-                if total_data and asyncio.get_event_loop().time() - begin > timeout:
-                    break
-                elif asyncio.get_event_loop().time() - begin > timeout * 2:
-                    break
-
-                try:
-                    socket_data = await asyncio.wait_for(reader.read(8192), timeout=1)
-                    if socket_data:
-                        total_data.append(socket_data.decode())
-                        begin = asyncio.get_event_loop().time()
-                        LOGGER.debug(f"Data chunk received: {socket_data.decode()}")
-                    else:
-                        await asyncio.sleep(0.1)
-                except asyncio.TimeoutError:
-                    break  # If reading data takes too long, break out
-
-            writer.close()
-            await writer.wait_closed()
-            LOGGER.debug("Connection closed")
+            total_data = [await self._exchange(bytes('set set_operation_enabled false' + '\n' ,'utf-8'))]
 
             request = ''.join(total_data)
             LOGGER.debug(f"Request response: {request}")
@@ -554,46 +340,11 @@ class WaterHeater(object):
 
         return None
 
+    @_serialized
     async def turn_on(self):
         LOGGER.debug("Turning on water heater")
         try:
-            # Create a socket object
-            reader, writer = await asyncio.open_connection(self.host, PORT)
-            LOGGER.debug("Connection established")
-
-            # Assuming the server sends data upon connection
-            socket_data = await reader.read(1024)
-            socket_data = socket_data.decode('utf-8')
-            LOGGER.debug(f"Initial data received: {socket_data}")
-
-            writer.write(bytes('set set_operation_enabled true' + '\n', 'utf-8'))
-            await writer.drain()
-            LOGGER.debug("Sent 'set_operation_enabled' command")
-
-            total_data = []
-            timeout = 2
-
-            begin = asyncio.get_event_loop().time()
-            while True:
-                if total_data and asyncio.get_event_loop().time() - begin > timeout:
-                    break
-                elif asyncio.get_event_loop().time() - begin > timeout * 2:
-                    break
-
-                try:
-                    socket_data = await asyncio.wait_for(reader.read(8192), timeout=1)
-                    if socket_data:
-                        total_data.append(socket_data.decode())
-                        begin = asyncio.get_event_loop().time()
-                        LOGGER.debug(f"Data chunk received: {socket_data.decode()}")
-                    else:
-                        await asyncio.sleep(0.1)
-                except asyncio.TimeoutError:
-                    break  # If reading data takes too long, break out
-
-            writer.close()
-            await writer.wait_closed()
-            LOGGER.debug("Connection closed")
+            total_data = [await self._exchange(bytes('set set_operation_enabled true' + '\n', 'utf-8'))]
 
             request = ''.join(total_data)
             LOGGER.debug(f"Request response: {request}")
@@ -614,46 +365,11 @@ class WaterHeater(object):
 
         return None
 
+    @_serialized
     async def do_maintenance_retrieval(self):
         LOGGER.debug("Performing maintenance retrieval")
         try:
-            # Create a socket object
-            reader, writer = await asyncio.open_connection(self.host, PORT)
-            LOGGER.debug("Connection established")
-
-            # Assuming the server sends data upon connection
-            socket_data = await reader.read(1024)
-            socket_data = socket_data.decode('utf-8')
-            LOGGER.debug(f"Initial data received: {socket_data}")
-
-            writer.write(bytes('set do_maintenance_retrieval true' + '\n', 'utf-8'))
-            await writer.drain()
-            LOGGER.debug("Sent 'do_maintenance_retrieval' command")
-
-            total_data = []
-            timeout = 2
-
-            begin = asyncio.get_event_loop().time()
-            while True:
-                if total_data and asyncio.get_event_loop().time() - begin > timeout:
-                    break
-                elif asyncio.get_event_loop().time() - begin > timeout * 2:
-                    break
-
-                try:
-                    socket_data = await asyncio.wait_for(reader.read(8192), timeout=1)
-                    if socket_data:
-                        total_data.append(socket_data.decode())
-                        begin = asyncio.get_event_loop().time()
-                        LOGGER.debug(f"Data chunk received: {socket_data.decode()}")
-                    else:
-                        await asyncio.sleep(0.1)
-                except asyncio.TimeoutError:
-                    break  # If reading data takes too long, break out
-
-            writer.close()
-            await writer.wait_closed()
-            LOGGER.debug("Connection closed")
+            total_data = [await self._exchange(bytes('set do_maintenance_retrieval true' + '\n', 'utf-8'))]
 
             request = ''.join(total_data)
             LOGGER.debug(f"Request response: {request}")
