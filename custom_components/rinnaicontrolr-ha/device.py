@@ -50,7 +50,7 @@ class RinnaiDeviceDataUpdateCoordinator(DataUpdateCoordinator):
 		try:
 			async with async_timeout.timeout(10):
 				await self._update_device()
-		except (IndexError) as error:
+		except (IndexError, asyncio.TimeoutError) as error:
 			raise UpdateFailed(error) from error
 	
 	@property
@@ -398,7 +398,15 @@ class RinnaiDeviceDataUpdateCoordinator(DataUpdateCoordinator):
 
 	async def _update_device(self, *_) -> None:
 		"""Update the device information from the API"""
-		self._device_info = await self.waterHeater.get_status()
+		status = await self.waterHeater.get_status()
+		if not status:
+			# Raising marks entities unavailable and makes HA back off and retry,
+			# instead of silently publishing empty data as a successful update.
+			raise UpdateFailed(
+				f"No data from Rinnai controller at {self.waterHeater.host}; "
+				"if its IP address changed, use Reconfigure on the integration"
+			)
+		self._device_info = status
 		LOGGER.debug("Rinnai device data: %s", self._device_info)
 
 	def start_maintenance_timer(self):

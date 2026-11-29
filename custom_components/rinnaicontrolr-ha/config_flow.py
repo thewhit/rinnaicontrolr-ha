@@ -35,14 +35,12 @@ async def validate_input(hass: HomeAssistant, data):
     if not is_host_valid(data[CONF_HOST]):
         raise InvalidHost
     
+    waterHeater = WaterHeater(data[CONF_HOST])
+    sysinfo = await waterHeater.get_sysinfo()
     try:
-        waterHeater = WaterHeater(data[CONF_HOST])
-        sysinfo = await waterHeater.get_sysinfo()
         return {"title": sysinfo["sysinfo"]["serial-number"]}
-    except ConnectionRefusedError:
-        raise ConnectionRefusedError
-    except TimeoutError:
-        raise TimeoutError
+    except (KeyError, TypeError) as err:
+        raise CannotConnect from err
 
 class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Rinnai."""
@@ -66,11 +64,39 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         CONF_REFRESH_INTERVAL: DEFAULT_REFRESH_INTERVAL,
                     },
                 )
+            except InvalidHost:
+                errors["base"] = "invalid_host"
             except CannotConnect:
                 errors["base"] = "cannot_connect"
 
         return self.async_show_form(
             step_id="user", data_schema=DATA_SCHEMA, errors=errors
+        )
+
+    async def async_step_reconfigure(self, user_input=None):
+        """Change the controller's host (e.g. after a DHCP IP change)."""
+        entry = self._get_reconfigure_entry()
+        errors = {}
+        if user_input is not None:
+            try:
+                info = await validate_input(self.hass, user_input)
+                if info["title"] != entry.title:
+                    errors["base"] = "another_device"
+                else:
+                    return self.async_update_reload_and_abort(
+                        entry, data_updates={CONF_HOST: user_input[CONF_HOST]}
+                    )
+            except InvalidHost:
+                errors["base"] = "invalid_host"
+            except CannotConnect:
+                errors["base"] = "cannot_connect"
+
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=self.add_suggested_values_to_schema(
+                DATA_SCHEMA, user_input or {CONF_HOST: entry.data[CONF_HOST]}
+            ),
+            errors=errors,
         )
 
     @staticmethod

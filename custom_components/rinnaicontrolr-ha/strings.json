@@ -2,6 +2,10 @@
     "title": "Rinnai Control-R",
     "config": {
         "step": {
+            "reconfigure": {
+                "title": "Update controller address",
+                "data": {"host": "Host"}
+            },
             "user": {
                 "data": {
                     "host": "[%key:common::config_flow::data::host%]",
@@ -11,11 +15,14 @@
             }
         },
         "error": {
+            "invalid_host": "Invalid host name or IP address",
+            "another_device": "That address belongs to a different water heater",
             "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
             "invalid_auth": "[%key:common::config_flow::error::invalid_auth%]",
             "unknown": "[%key:common::config_flow::error::unknown%]"
         },
         "abort": {
+            "reconfigure_successful": "Host updated",
             "already_configured": "[%key:common::config_flow::abort::already_configured_device%]"
         }
     },
